@@ -548,13 +548,13 @@ test("content sticking out of the frame stops the run, even where float32 rounds
   assert.match(reportsOn(page)[0].characters, new RegExp(`Content sticks out of the frame \\(right 0.0012 px\\).*: ${v.name}`));
 });
 
-test("an overhang within the tolerance passes, even where float32 doubles it", async () => {
+test("an overhang within the tolerance passes, even where float32 rounds it above the tolerance", async () => {
   const set = componentSet("add", variants(FOUR));
   set.x = 10000;
   const v = set.children[0];
-  drawnOutside(v, { left: 0.00049 });
+  drawnOutside(v, { left: 0.00085 });
   const at = v.absoluteRenderBounds, frame = v.absoluteBoundingBox;
-  assert.ok(frame.x - at.x > 0.0009, "at its place the overhang reads as a whole float32 step");
+  assert.ok(frame.x - at.x > 0.0009, "at its place the overhang reads as a whole float32 step, 0.000977");
 
   const notes = await runPlugin([set]);
 
@@ -594,19 +594,15 @@ test("the rows fluent skips follow its top row, the rest keep their order", asyn
   assert.equal(topLeft(set).variantProperties.Set, "fluent");
 });
 
-// Whole-page rows
+// Whole-page row
 
-test("whole-page mode wraps the sets into rows no wider than 8000 px", async () => {
+test("whole-page mode keeps every set in one row, however long", async () => {
   const sets = Array.from({ length: 150 }, (_, i) => componentSet(`s${String(i).padStart(3, "0")}`, variants(ICON)));
 
   await runPlugin(sets.slice().reverse());
 
-  const rows = [...new Set(sets.map(s => s.y))];
-  assert.deepEqual(rows, [0, 56 + 20], "two rows, the second one a set height and a gap lower");
-  assert.ok(sets.every(s => s.x + s.width <= 8000), "every set ends within 8000 px");
-  const second = sets.filter(s => s.y > 0);
-  assert.equal(second[0].x, 0, "the second row starts at the left edge");
-  assert.deepEqual(sets.map(s => s.name), sets.slice().sort((a, b) => a.y - b.y || a.x - b.x).map(s => s.name), "rows keep the name order");
+  assert.deepEqual([...new Set(sets.map(s => s.y))], [0]);
+  assert.deepEqual(sets.map(s => s.x), sets.map((_, i) => i * (56 + 20)), "by name, a gap apart");
 });
 
 // Layer order

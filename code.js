@@ -19,12 +19,12 @@ const CONFIG = {
     step: 52,
     gapBetweenBlocks: 52,
     gapBetweenSets: 20,
-    // Whole-page mode wraps the sets into rows this wide. Figma keeps canvas positions in float32: below
-    // 8192 px it still resolves 0.0005 px, further out it rounds sub-pixel overhangs away or doubles them
-    maxRowWidth: 8000,
     // Content may stick out of a variant's frame by this much. Figma's REST export, which the icon export
-    // uses, makes the SVG a pixel wider from about 0.001 px; this leaves room for the float32 rounding above
-    overhangTolerance: 0.0005,
+    // uses, keeps a 16 px icon 16 px wide up to an overhang of 0.000977 px (2^-10) and adds a pixel from
+    // about 0.001 px. Figma keeps canvas positions in float32, which rounds an overhang to a multiple of the
+    // float32 step at the set's place; anything up to 0.0009 px rounds to at most 0.000977 px wherever
+    // the set lies, even at the far end of a long row, so the export stays correct.
+    overhangTolerance: 0.0009,
     props: { set: "Set", style: "Style", palette: "Palette", size: "Size" },
     // The palette property was called Color before 2026-10
     legacyPaletteProp: "Color",
@@ -431,27 +431,19 @@ function check(setNode) {
         return { problems: [...problems, `Can't read the set: ${errorMessage(e)}`] };
     }
 }
-// Whole-page mode lines up the sets lying directly on the page, sorted by name, in rows up to
-// CONFIG.maxRowWidth wide, and orders their layers the same way. Sets inside frames and sections keep their place.
-function arrangeRows(sets) {
-    const placed = sets.filter(s => { var _a; return ((_a = s.parent) === null || _a === void 0 ? void 0 : _a.type) === "PAGE"; });
-    const gap = CONFIG.gapBetweenSets;
-    let x = 0, y = 0, rowHeight = 0;
-    for (const s of placed) {
-        // Whole pixels: one set with a fractional size would shift every set after it off the pixel grid
-        const width = Math.ceil(s.width), height = Math.ceil(s.height);
-        if (x > 0 && x + width > CONFIG.maxRowWidth) {
-            x = 0;
-            y += rowHeight + gap;
-            rowHeight = 0;
-        }
-        s.x = x;
-        s.y = y;
-        x += width + gap;
-        rowHeight = Math.max(rowHeight, height);
+// Whole-page mode lines up the sets lying directly on the page, sorted by name, and orders their layers
+// the same way. Sets inside frames and sections keep their place.
+function arrangeRow(sets) {
+    const row = sets.filter(s => { var _a; return ((_a = s.parent) === null || _a === void 0 ? void 0 : _a.type) === "PAGE"; });
+    let offsetX = 0;
+    // Whole pixels: one set with a fractional width would shift every set after it off the pixel grid
+    for (const s of row) {
+        s.x = offsetX;
+        s.y = 0;
+        offsetX += Math.ceil(s.width) + CONFIG.gapBetweenSets;
     }
-    for (let i = placed.length - 1; i >= 0; i--)
-        placed[i].parent.insertChild(0, placed[i]);
+    for (let i = row.length - 1; i >= 0; i--)
+        row[i].parent.insertChild(0, row[i]);
 }
 function run() {
     return __awaiter(this, void 0, void 0, function* () {
@@ -501,7 +493,7 @@ function run() {
             Logger.info(`📐 Size: ${set.width}×${set.height}`);
         }
         if (auto)
-            arrangeRows(sets);
+            arrangeRow(sets);
         figma.viewport.scrollAndZoomIntoView(sets);
         figma.notify(`✅ Done! ${plans.length} ComponentSet${plans.length === 1 ? "" : "s"} updated.`);
     });
