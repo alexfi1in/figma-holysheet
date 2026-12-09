@@ -11,11 +11,18 @@ const CONFIG = {
   step: 52,
   gapBetweenBlocks: 52,
   gapBetweenSets: 20,
+  // Whole-page mode wraps the sets into rows this wide. Figma keeps canvas positions in float32: below
+  // 8192 px it still resolves 0.0005 px, further out it rounds sub-pixel overhangs away or doubles them
+  maxRowWidth: 8000,
+  // Content may stick out of a variant's frame by this much. Figma's REST export, which the icon export
+  // uses, makes the SVG a pixel wider from about 0.001 px; this leaves room for the float32 rounding above
+  overhangTolerance: 0.0005,
   props: { set: "Set", style: "Style", palette: "Palette", size: "Size" },
   // The palette property was called Color before 2026-10
   legacyPaletteProp: "Color",
-  // Known values in layout order; unknown ones follow alphabetically. The top-left variant
-  // (first Set, Style and palette, smallest Size) becomes the set's default variant in Figma.
+  // Known values in layout order; unknown ones follow alphabetically. The top-left variant becomes the
+  // set's default variant in Figma: the first Set block's top row always comes first (see LayoutService.plan),
+  // and in it the smallest Size of the first Set.
   setOrder: ["fluent", "desktop_classic", "blazor_classic"],
   styleOrder: ["regular", "light", "filled"],
   paletteOrder: ["neutral", "colored"]
@@ -37,6 +44,8 @@ interface VariantInfo {
   propertyValues: Record<string, Set<string>>;
   variants: Variant[];
 }
+// `row` is the top of the variant's grid row: variants of one row share it, whatever their height
+type Position = { x: number; y: number; row: number };
 
 /** ========== [ INSPECTOR ] ========== **/
 const Inspector = (() => {
@@ -80,6 +89,117 @@ const Inspector = (() => {
     return null;
   }
 
+  // The palette property a set uses: Palette, or the old Color in sets made before 2026-10
+  function paletteProp(info: VariantInfo): string {
+    return info.propertyValues[CONFIG.props.palette] ? CONFIG.props.palette : CONFIG.legacyPaletteProp;
+  }
+
+  const isNumber = (s: string) => s.trim() !== "" && Number.isFinite(Number(s));
+  // Up to 5 decimals: enough to show 16.0002 or 15.99997, which 2 decimals would print as 16
+  const px = (n: number) => String(Number(n.toFixed(5)));
+
+  // Problems the layout can't place correctly: without these checks variants overlap or land in the wrong column
+  function checkProperties(info: VariantInfo): string[] {
+    const { props, step } = CONFIG;
+    const palette = paletteProp(info);
+    const problems: string[] = [];
+
+    const missing = [props.style, palette, props.size].filter(k => !info.propertyValues[k]);
+    if (missing.length) {
+      const names = missing.map(k => (k === palette ? `${props.palette} (or the old ${CONFIG.legacyPaletteProp})` : k));
+      problems.push(`Missing variant propert${missing.length === 1 ? "y" : "ies"}: ${names.join(", ")}.`);
+    }
+
+    const known = [props.set, props.style, palette, props.size];
+    for (const k of info.propertyKeys) {
+      if (!known.includes(k)) problems.push(`Unknown variant property "${k}": HolySheet can't place it, the variants would overlap.`);
+    }
+
+    for (const v of Array.from(info.propertyValues[props.size] ?? [])) {
+      if (!isNumber(v)) problems.push(`Size is not a number: "${v}".`);
+    }
+
+    for (const v of info.variants) {
+      const { width, height } = v.node;
+      const size = v.properties[props.size];
+      if (size !== undefined && isNumber(size) && (width !== Number(size) || height !== Number(size))) {
+        problems.push(`Frame is ${px(width)}×${px(height)} px, Size is ${size}: ${v.node.name}`);
+      }
+      if (width > step || height > step) problems.push(`Larger than the ${step} px cell (${px(width)}×${px(height)}): ${v.node.name}`);
+    }
+    return problems;
+  }
+
+  // Content that sticks out of a variant's frame makes the exported SVG a pixel wider. Figma rounds canvas
+  // positions to float32, so far from the canvas origin a sub-pixel overhang reads as 0 or as twice its size:
+  // the set is measured at the origin, where float32 is precise, and goes back to its place right after.
+  function contentOverhangs(set: ComponentSetNode): string[] {
+    const problems: string[] = [];
+    const box = set.absoluteBoundingBox;
+    const x0 = set.x, y0 = set.y;
+    try {
+      if (box) { set.x = x0 - box.x; set.y = y0 - box.y; }
+      for (const v of set.children) {
+        if (v.type !== "COMPONENT") continue;
+        const frame = v.absoluteBoundingBox, drawn = v.absoluteRenderBounds;
+        if (!frame || !drawn) continue;
+        const sides: [string, number][] = [
+          ["left", frame.x - drawn.x],
+          ["top", frame.y - drawn.y],
+          ["right", drawn.x + drawn.width - (frame.x + frame.width)],
+          ["bottom", drawn.y + drawn.height - (frame.y + frame.height)],
+        ];
+        const out = sides.filter(([, by]) => by > CONFIG.overhangTolerance);
+        if (out.length) {
+          const where = out.map(([side, by]) => `${side} ${px(by)} px`).join(", ");
+          problems.push(`Content sticks out of the frame (${where}), the exported SVG gets an extra pixel: ${v.name}`);
+        }
+      }
+    } finally {
+      set.x = x0; set.y = y0;
+    }
+    return problems;
+  }
+
+  // Figma refuses to read the properties of a set whose variant names clash, but the names stay
+  // readable: find the clash there, so the report names the variant instead of Figma's generic error
+  function explainBrokenSet(set: ComponentSetNode, figmaMessage: string): string[] {
+    const problems: string[] = [];
+    const parsed: { name: string; props: Record<string, string> }[] = [];
+    for (const child of set.children) {
+      if (child.type !== "COMPONENT") continue;
+      const props: Record<string, string> = {};
+      let wellFormed = true;
+      for (const part of child.name.split(",")) {
+        const i = part.indexOf("=");
+        const key = i > 0 ? part.slice(0, i).trim() : "";
+        if (!key) { wellFormed = false; break; }
+        props[key] = part.slice(i + 1).trim();
+      }
+      if (wellFormed) parsed.push({ name: child.name, props });
+      else problems.push(`Name is not "Property=Value, …": ${child.name}`);
+    }
+
+    // A property most variants lack is extra on the few that have it; one most variants have is missing from the rest
+    const keySet = new Set<string>();
+    parsed.forEach(p => Object.keys(p.props).forEach(k => keySet.add(k)));
+    const keys = Array.from(keySet).sort();
+    for (const k of keys) {
+      const having = parsed.filter(p => k in p.props);
+      if (having.length * 2 <= parsed.length) having.forEach(p => problems.push(`Extra property ${k}: ${p.name}`));
+      else parsed.filter(p => !(k in p.props)).forEach(p => problems.push(`No ${k} value: ${p.name}`));
+    }
+
+    const seen = new Set<string>();
+    for (const p of parsed) {
+      const key = keys.map(k => `${k}=${p.props[k] ?? ""}`).join("|");
+      if (seen.has(key)) problems.push(`Same properties as another variant: ${p.name}`);
+      seen.add(key);
+    }
+
+    return problems.length ? problems : [`Figma reports errors in this set (${figmaMessage}). Open the set in Figma to see them.`];
+  }
+
   function resetConstraints(node: ComponentNode) {
     node.constraints = { horizontal: "MIN", vertical: "MIN" };
   }
@@ -102,7 +222,10 @@ const Inspector = (() => {
     return variants.length ? { set: set.name, variants } : null;
   }
 
-  return { variantKey, readVariantProperties, validate, resetConstraints, applyCenterConstraints, collectRotationIssuesGrouped };
+  return {
+    variantKey, readVariantProperties, validate, paletteProp, checkProperties, contentOverhangs, explainBrokenSet,
+    resetConstraints, applyCenterConstraints, collectRotationIssuesGrouped,
+  };
 })();
 
 /** ========== [ LAYOUT ] ========== **/
@@ -112,10 +235,12 @@ const LayoutService = (() => {
     return keys.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   }
 
-  function plan(info: VariantInfo): Map<string, { x: number; y: number }> | null {
-    const { step, padding, gapBetweenBlocks, props, legacyPaletteProp } = CONFIG;
+  // Whole pixels everywhere: an odd or fractional variant height would otherwise give fractional
+  // coordinates to the whole set, and a fractional set width to every set after it in the row
+  function plan(info: VariantInfo): Map<string, Position> | null {
+    const { step, padding, gapBetweenBlocks, props } = CONFIG;
     const { set: setProp, style: styleProp, size: sizeProp } = props;
-    const paletteProp = info.propertyValues[props.palette] ? props.palette : legacyPaletteProp;
+    const paletteProp = Inspector.paletteProp(info);
 
     const styles = sortByOrder(Array.from(info.propertyValues[styleProp] ?? []), CONFIG.styleOrder);
     const palettes = sortByOrder(Array.from(info.propertyValues[paletteProp] ?? []), CONFIG.paletteOrder);
@@ -137,36 +262,51 @@ const LayoutService = (() => {
 
     const idx = (arr: string[]) => new Map(arr.map((v, i) => [v, i] as const));
     const iStyle = idx(styles), iPalette = idx(palettes), iSize = idx(sizes);
+    const setKeys = sortByOrder(Array.from(setGroups.keys()), CONFIG.setOrder);
 
-    const pos = new Map<string, { x: number; y: number }>();
+    // Grid rows: every Style × palette pair, in that order
+    const gridRow = (v: Variant) =>
+      (iStyle.get(v.properties[styleProp] ?? "") ?? 0) * palettes.length + (iPalette.get(v.properties[paletteProp] ?? "") ?? 0);
+    // The top-left variant becomes the set's default. When the first Set block has nothing in the top row
+    // (fluent has only colored icons, desktop_classic has neutral ones too), that default would come from
+    // another block: then the first block's own top row goes first, and the rows above it follow it.
+    const firstBlockTop = Math.min(...setGroups.get(setKeys[0])!.map(gridRow));
+    const rowOrder = Array.from({ length: styles.length * palettes.length }, (_, i) => i);
+    if (info.variants.some(v => gridRow(v) < firstBlockTop)) {
+      rowOrder.splice(firstBlockTop, 1);
+      rowOrder.unshift(firstBlockTop);
+    }
+    const rowPlace = new Map(rowOrder.map((r, i) => [r, i] as const));
+
+    const pos = new Map<string, Position>();
     let baseX = 0;
     const blockW = sizes.length * step;
 
-    for (const setKey of sortByOrder(Array.from(setGroups.keys()), CONFIG.setOrder)) {
+    for (const setKey of setKeys) {
       for (const v of setGroups.get(setKey)!) {
         const sx = iSize.get(v.properties[sizeProp] ?? "") ?? 0;
-        const sy = iStyle.get(v.properties[styleProp] ?? "") ?? 0;
-        const py = iPalette.get(v.properties[paletteProp] ?? "") ?? 0;
-        const x = baseX + sx * step + padding;
-        const cellTop = sy * (palettes.length * step) + py * step + padding;
-        const y = cellTop + step / 2 - v.node.height / 2;
-        pos.set(Inspector.variantKey(v.properties, info.propertyKeys), { x, y });
+        const x = Math.round(baseX + sx * step + padding);
+        const row = (rowPlace.get(gridRow(v)) ?? 0) * step + padding;
+        const y = Math.round(row + step / 2 - v.node.height / 2);
+        pos.set(Inspector.variantKey(v.properties, info.propertyKeys), { x, y, row });
       }
       baseX += blockW + gapBetweenBlocks;
     }
     return pos;
   }
 
-  function apply(info: VariantInfo, map: Map<string, { x: number; y: number }>, setNode: ComponentSetNode) {
+  function apply(info: VariantInfo, map: Map<string, Position>, setNode: ComponentSetNode) {
+    const at = (v: Variant) => map.get(Inspector.variantKey(v.properties, info.propertyKeys));
     info.variants.forEach(v => {
       Inspector.resetConstraints(v.node);
-      const p = map.get(Inspector.variantKey(v.properties, info.propertyKeys));
-      v.node.x = p?.x ?? 0;
-      v.node.y = p?.y ?? 0;
+      v.node.x = at(v)?.x ?? 0;
+      v.node.y = at(v)?.y ?? 0;
     });
 
-    const ordered = setNode.children.slice().sort((a, b) => (a.y === b.y ? a.x - b.x : a.y - b.y));
-    ordered.forEach((n, i) => setNode.insertChild(i, n));
+    // Layers in reading order: grid row by grid row, left to right. Sorting by y would put the taller
+    // icons of a row first, since every icon is centred in its cell.
+    const ordered = info.variants.slice().sort((a, b) => ((at(a)?.row ?? 0) - (at(b)?.row ?? 0)) || (a.node.x - b.node.x));
+    ordered.forEach((v, i) => setNode.insertChild(i, v.node));
 
     if (!setNode.children.length) return;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -174,8 +314,12 @@ const LayoutService = (() => {
       minX = Math.min(minX, c.x); minY = Math.min(minY, c.y);
       maxX = Math.max(maxX, c.x + c.width); maxY = Math.max(maxY, c.y + c.height);
     });
-    setNode.children.forEach(c => { c.x -= (minX - CONFIG.padding); c.y -= (minY - CONFIG.padding); });
-    setNode.resizeWithoutConstraints(maxX - minX + CONFIG.padding * 2, maxY - minY + CONFIG.padding * 2);
+    const dx = Math.round(minX - CONFIG.padding), dy = Math.round(minY - CONFIG.padding);
+    setNode.children.forEach(c => { c.x -= dx; c.y -= dy; });
+    setNode.resizeWithoutConstraints(
+      Math.round(maxX - minX + CONFIG.padding * 2),
+      Math.round(maxY - minY + CONFIG.padding * 2),
+    );
     info.variants.forEach(v => Inspector.applyCenterConstraints(v.node));
   }
 
@@ -252,7 +396,9 @@ async function createReport(groups: SetProblems[]): Promise<void> {
 }
 
 /** ========== [ MAIN ] ========== **/
-const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
+// Reads `message` directly: an error thrown from another JS realm is not `instanceof Error` here
+const errorMessage = (e: unknown) =>
+  (e && typeof e === "object" && "message" in e ? String((e as { message: unknown }).message) : String(e));
 
 // The sets a selection points at: selected sets, the set around a selected variant or layer,
 // and the sets inside selected frames, sections and groups
@@ -267,7 +413,7 @@ function setsInSelection(selection: readonly SceneNode[]): ComponentSetNode[] {
   return Array.from(found);
 }
 
-type Plan = { set: ComponentSetNode; info: VariantInfo; positions: Map<string, { x: number; y: number }> };
+type Plan = { set: ComponentSetNode; info: VariantInfo; positions: Map<string, Position> };
 
 // Checks one set without changing it: its layout plan, or every problem that stops it from being laid out
 function check(setNode: ComponentSetNode): { plan: Plan } | { problems: string[] } {
@@ -275,25 +421,37 @@ function check(setNode: ComponentSetNode): { plan: Plan } | { problems: string[]
   try {
     const rotated = Inspector.collectRotationIssuesGrouped(setNode);
     if (rotated) problems.push(...rotated.variants.map(v => `Rotation ≠ 0, set it to 0: ${v}`));
-    const info = Inspector.readVariantProperties(setNode);
+    let info: VariantInfo | null;
+    try { info = Inspector.readVariantProperties(setNode); }
+    catch (e) { return { problems: [...problems, ...Inspector.explainBrokenSet(setNode, errorMessage(e))] }; }
     if (!info) return { problems: [...problems, "No variants."] };
     const duplicate = Inspector.validate(info);
     if (duplicate) problems.push(duplicate);
+    problems.push(...Inspector.checkProperties(info));
+    problems.push(...Inspector.contentOverhangs(setNode));
+    if (problems.length) return { problems };
     const positions = LayoutService.plan(info);
-    if (!positions) problems.push("Missing required variant properties (Style/Palette/Size).");
-    return problems.length || !positions ? { problems } : { plan: { set: setNode, info, positions } };
+    return positions ? { plan: { set: setNode, info, positions } } : { problems: ["Can't plan the layout of this set."] };
   } catch (e) {
     return { problems: [...problems, `Can't read the set: ${errorMessage(e)}`] };
   }
 }
 
-// Whole-page mode lines up the sets lying directly on the page, sorted by name, and orders their layers
-// the same way. Sets inside frames and sections keep their place.
-function arrangeRow(sets: ComponentSetNode[]) {
-  const row = sets.filter(s => s.parent?.type === "PAGE");
-  let offsetX = 0;
-  for (const s of row) { s.x = offsetX; s.y = 0; offsetX += s.width + CONFIG.gapBetweenSets; }
-  for (let i = row.length - 1; i >= 0; i--) row[i].parent!.insertChild(0, row[i]);
+// Whole-page mode lines up the sets lying directly on the page, sorted by name, in rows up to
+// CONFIG.maxRowWidth wide, and orders their layers the same way. Sets inside frames and sections keep their place.
+function arrangeRows(sets: ComponentSetNode[]) {
+  const placed = sets.filter(s => s.parent?.type === "PAGE");
+  const gap = CONFIG.gapBetweenSets;
+  let x = 0, y = 0, rowHeight = 0;
+  for (const s of placed) {
+    // Whole pixels: one set with a fractional size would shift every set after it off the pixel grid
+    const width = Math.ceil(s.width), height = Math.ceil(s.height);
+    if (x > 0 && x + width > CONFIG.maxRowWidth) { x = 0; y += rowHeight + gap; rowHeight = 0; }
+    s.x = x; s.y = y;
+    x += width + gap;
+    rowHeight = Math.max(rowHeight, height);
+  }
+  for (let i = placed.length - 1; i >= 0; i--) placed[i].parent!.insertChild(0, placed[i]);
 }
 
 async function run() {
@@ -336,7 +494,7 @@ async function run() {
     Logger.info(`📐 Size: ${set.width}×${set.height}`);
   }
 
-  if (auto) arrangeRow(sets);
+  if (auto) arrangeRows(sets);
 
   figma.viewport.scrollAndZoomIntoView(sets);
   figma.notify(`✅ Done! ${plans.length} ComponentSet${plans.length === 1 ? "" : "s"} updated.`);
